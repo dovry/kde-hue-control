@@ -14,6 +14,16 @@ A Python system-tray application for controlling Philips Hue lights on KDE Plasm
 - Settings cogwheel for Hue Bridge connection and configuration file shortcuts.
 - Persistent preferences and automatic reconnection to a saved bridge at startup.
 
+## Screenshots
+
+![Top Bar icon](img/top_bar.png)
+
+![Minimal size](img/minimum_size.png)
+
+![Max size](img/max_size.png)
+
+![Settings Window](img/settings.png)
+
 ## Requirements
 
 - Linux with KDE Plasma and an active Wayland desktop session.
