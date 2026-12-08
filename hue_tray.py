@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
@@ -15,15 +16,20 @@ from PyQt6.QtGui import QAction, QIcon, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMenu, QPushButton, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget,
-    QSpinBox, QStyle, QMessageBox, QToolButton, QDialog
+    QSpinBox, QStyle, QMessageBox, QToolButton, QDialog, QInputDialog, QScrollArea
 )
 
 APP_DIR = Path.home() / ".config" / "hue-tray"
 CONFIG_FILE = APP_DIR / "settings.json"
 IDLE_MARKER = APP_DIR / "idle-state"
 SWAYIDLE_LOG = APP_DIR / "swayidle.log"
+LOG_MAX_BYTES = 1024 * 1024
+DEFAULT_MAX_VISIBLE_BULBS = 4
+MAX_VISIBLE_BULBS_LIMIT = 20
 
 DEFAULTS = {
+    "log_backups": 3,
+    "max_visible_bulbs": DEFAULT_MAX_VISIBLE_BULBS,
     "idle_seconds": 60,
     "minimum_brightness": 20,
     "fade_seconds": 2,
@@ -62,6 +68,63 @@ def save_config(config):
     temp.replace(CONFIG_FILE)
 
 
+class RollingLog:
+    def __init__(self, path, backups, max_bytes=LOG_MAX_BYTES):
+        self.path = path
+        self.max_bytes = max_bytes
+        self.lock = threading.Lock()
+        self.set_backups(backups)
+        with self.lock:
+            if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+                self.rotate()
+
+    def archive(self, number):
+        return self.path.with_name(f"{self.path.name}.{number}")
+
+    def set_backups(self, count):
+        with self.lock:
+            self.backups = count
+            for path in self.path.parent.glob(f"{self.path.name}.*"):
+                suffix = path.name.rsplit(".", 1)[-1]
+                if suffix.isdigit() and int(suffix) > count:
+                    path.unlink(missing_ok=True)
+
+    def rotate(self):
+        if self.backups:
+            self.archive(self.backups).unlink(missing_ok=True)
+            for number in range(self.backups - 1, 0, -1):
+                source = self.archive(number)
+                if source.exists():
+                    source.replace(self.archive(number + 1))
+            if self.path.exists():
+                self.path.replace(self.archive(1))
+        else:
+            self.path.unlink(missing_ok=True)
+
+    def write(self, data):
+        with self.lock:
+            while data:
+                size = self.path.stat().st_size if self.path.exists() else 0
+                if size >= self.max_bytes:
+                    self.rotate()
+                    size = 0
+                length = min(len(data), self.max_bytes - size)
+                with self.path.open("ab") as stream:
+                    stream.write(data[:length])
+                data = data[length:]
+
+    def drain(self, pipe):
+        with pipe:
+            while True:
+                chunk = pipe.read(8192)
+                if not chunk:
+                    break
+                try:
+                    self.write(chunk)
+                except OSError as exc:
+                    print(f"swayidle log write failed: {exc}", file=sys.stderr)
+
+
 class BulbRow(QFrame):
     def __init__(self, light_id, light, prefs, on_change):
         super().__init__()
@@ -74,7 +137,8 @@ class BulbRow(QFrame):
         layout.setSpacing(6)
 
         top = QHBoxLayout()
-        self.name_label = QLabel(light.name)
+        self.bridge_name = str(prefs["name"])
+        self.name_label = QLabel(str(prefs.get("custom_name", "")).strip() or self.bridge_name)
         self.name_label.setObjectName("BulbName")
         self.auto = QCheckBox("Auto dim")
         self.auto.setChecked(bool(prefs.get("auto_dim", True)))
@@ -84,6 +148,14 @@ class BulbRow(QFrame):
         self.power.setChecked(bool(light.on))
         self.power.clicked.connect(self.power_changed)
         top.addWidget(self.name_label)
+        rename = QToolButton(self)
+        rename.setIcon(QIcon.fromTheme("document-edit"))
+        if rename.icon().isNull():
+            rename.setText("Rename")
+        rename.setToolTip("Rename bulb")
+        rename.setAccessibleName("Rename bulb")
+        rename.clicked.connect(self.rename_bulb)
+        top.addWidget(rename)
         top.addStretch(1)
         top.addWidget(self.auto)
         top.addWidget(self.power)
@@ -109,6 +181,14 @@ class BulbRow(QFrame):
         bottom.addWidget(self.slider, 1)
         bottom.addWidget(self.value)
         layout.addLayout(bottom)
+
+    def rename_bulb(self):
+        name, accepted = QInputDialog.getText(
+            self, "Rename bulb", "Custom name (blank uses Hue name):",
+            text=self.name_label.text()
+        )
+        if accepted:
+            self.on_change(self.light_id, self.slider.value(), self.auto.isChecked(), ("rename", name.strip()))
 
     def value_changed(self, value):
         self.value.setText(f"{value}%")
@@ -140,12 +220,25 @@ class HuePopup(QWidget):
         self.is_idle = False
         self.dimmed_ids = set()
         self.swayidle = None
+        self.log_thread = None
+        try:
+            backups = max(0, min(100, int(config.get("log_backups", 3))))
+        except (ValueError, TypeError):
+            backups = 3
+        self.config["log_backups"] = backups
+        try:
+            visible_bulbs = int(config.get("max_visible_bulbs", DEFAULT_MAX_VISIBLE_BULBS))
+        except (ValueError, TypeError, OverflowError):
+            visible_bulbs = DEFAULT_MAX_VISIBLE_BULBS
+        self.config["max_visible_bulbs"] = max(1, min(MAX_VISIBLE_BULBS_LIMIT, visible_bulbs))
+        self.rolling_log = RollingLog(SWAYIDLE_LOG, backups)
         self.setWindowTitle("Hue Control")
         # Keep the exact window type and show behavior from the working prototype.
         self.setWindowFlags(Qt.WindowType.Tool)
         self.setMinimumWidth(360)
         self.build_ui()
         self.apply_style()
+        self.update_bulb_scroll_height()
 
         self.idle_poll = QTimer(self)
         self.idle_poll.timeout.connect(self.check_idle_marker)
@@ -190,11 +283,22 @@ class HuePopup(QWidget):
         self.connect_btn.clicked.connect(lambda: self.connect_bridge())
         bridge_line.addWidget(self.connect_btn)
         settings_root.addLayout(bridge_line)
+        settings_root.addWidget(QLabel("Appearance"))
+        self.max_visible_bulbs_spin = self.add_spin_row(
+            settings_root, "Maximum visible bulbs", self.config["max_visible_bulbs"],
+            1, MAX_VISIBLE_BULBS_LIMIT, "bulbs"
+        )
+        self.max_visible_bulbs_spin.valueChanged.connect(self.save_max_visible_bulbs)
         settings_root.addWidget(QLabel("Configuration files"))
         self.add_file_controls(settings_root, CONFIG_FILE)
         self.add_file_controls(settings_root, Path.home() / ".python_hue")
         settings_root.addWidget(QLabel("Diagnostics"))
         self.add_file_controls(settings_root, SWAYIDLE_LOG)
+        self.log_backups_spin = self.add_spin_row(settings_root, "Old log files to keep", self.config["log_backups"], 0, 100, "files")
+        self.log_backups_spin.valueChanged.connect(self.save_log_retention)
+        log_hint = QLabel("Logs rotate at 1 MiB. Zero keeps only the current log.")
+        log_hint.setWordWrap(True)
+        settings_root.addWidget(log_hint)
         hint = QLabel("External configuration changes take effect after restarting. Close the app before editing settings to avoid overwriting changes.")
         hint.setWordWrap(True)
         hint.setObjectName("Note")
@@ -217,11 +321,24 @@ class HuePopup(QWidget):
         divider.setObjectName("Divider")
         root.addWidget(divider)
 
-        self.bulb_container = self.add_collapsible(root, "INDIVIDUAL BULBS", "bulbs_expanded")
+        bulbs_section = self.add_collapsible(root, "INDIVIDUAL BULBS", "bulbs_expanded")
+        self.bulb_scroll = QScrollArea()
+        self.bulb_scroll.setWidgetResizable(True)
+        self.bulb_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.bulb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.bulb_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.bulb_scroll.setAlignment(Qt.AlignmentFlag.AlignTop)
+        bulb_content = QWidget()
+        self.bulb_container = QVBoxLayout(bulb_content)
+        self.bulb_container.setContentsMargins(0, 0, 0, 0)
+        self.bulb_container.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.bulb_scroll.setWidget(bulb_content)
+        bulbs_section.addWidget(self.bulb_scroll)
         self.bulb_container.setSpacing(8)
         self.empty_label = QLabel("Connect to your Hue Bridge to load your bulbs.")
         self.empty_label.setObjectName("Note")
         self.bulb_container.addWidget(self.empty_label)
+        self.update_bulb_scroll_height()
 
         divider2 = QFrame()
         divider2.setFrameShape(QFrame.Shape.HLine)
@@ -231,7 +348,7 @@ class HuePopup(QWidget):
         settings = self.add_collapsible(root, "DIMMING SETTINGS", "settings_expanded")
         self.idle_spin = self.add_spin_row(settings, "Dim after", self.config["idle_seconds"], 5, 3600, "sec")
         self.min_spin = self.add_spin_row(settings, "Minimum brightness", self.config["minimum_brightness"], 0, 100, "%")
-        self.fade_spin = self.add_spin_row(settings, "Fade duration", self.config["fade_seconds"], 0, 30, "sec")
+        self.fade_spin = self.add_spin_row(settings, "Fade duration", self.config["fade_seconds"], 0, 3600, "sec")
         for spin in (self.idle_spin, self.min_spin, self.fade_spin):
             spin.valueChanged.connect(self.persist)
 
@@ -244,6 +361,23 @@ class HuePopup(QWidget):
         quit_btn.clicked.connect(QApplication.quit)
         footer.addWidget(quit_btn)
         root.addLayout(footer)
+
+    def save_max_visible_bulbs(self, count):
+        self.config["max_visible_bulbs"] = count
+        self.update_bulb_scroll_height()
+        QTimer.singleShot(0, self.adjustSize)
+        try:
+            save_config(self.config)
+        except OSError as exc:
+            QMessageBox.warning(self.settings_dialog, "Appearance", str(exc))
+
+    def save_log_retention(self, count):
+        try:
+            self.rolling_log.set_backups(count)
+            self.config["log_backups"] = count
+            save_config(self.config)
+        except OSError as exc:
+            QMessageBox.warning(self.settings_dialog, "Log retention", str(exc))
 
     def show_settings(self):
         self.settings_dialog.show()
@@ -376,6 +510,20 @@ class HuePopup(QWidget):
         finally:
             self.connect_btn.setEnabled(True)
 
+    def update_bulb_scroll_height(self):
+        max_visible = self.config["max_visible_bulbs"]
+        widgets = self.rows[:max_visible] or [self.empty_label]
+        for widget in widgets:
+            widget.ensurePolished()
+        height = sum(widget.sizeHint().height() for widget in widgets)
+        height += self.bulb_container.spacing() * (len(widgets) - 1)
+        self.bulb_scroll.setFixedHeight(height + 2 * self.bulb_scroll.frameWidth())
+        self.bulb_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOn if len(self.rows) > max_visible
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.bulb_scroll.verticalScrollBar().setValue(0)
+
     def populate_bulbs(self, lights):
         while self.bulb_container.count():
             item = self.bulb_container.takeAt(0)
@@ -403,11 +551,24 @@ class HuePopup(QWidget):
             self.bulb_container.addWidget(row)
             # Restore the saved slider level to the bulb on reconnect.
             self.set_brightness(row, row.slider.value(), fade=False)
+        self.update_bulb_scroll_height()
+        QTimer.singleShot(0, self.adjustSize)
         save_config(self.config)
 
     def bulb_changed(self, light_id, brightness, auto_dim, action):
         key = str(light_id)
         prefs = self.config.setdefault("bulb_settings", {}).setdefault(key, {})
+        if isinstance(action, tuple) and action[0] == "rename":
+            name = action[1].strip()
+            if name:
+                prefs["custom_name"] = name
+            else:
+                prefs.pop("custom_name", None)
+            save_config(self.config)
+            row = next((r for r in self.rows if r.light_id == key), None)
+            if row is not None:
+                row.name_label.setText(name or row.bridge_name)
+            return
         prefs["brightness"] = int(brightness)
         prefs["auto_dim"] = bool(auto_dim)
         save_config(self.config)
@@ -527,7 +688,6 @@ class HuePopup(QWidget):
             marker_q = shlex.quote(str(IDLE_MARKER))
             idle_cmd = f"printf '%s' idle > {marker_q}"
             active_cmd = f"printf '%s' active > {marker_q}"
-            log = open(SWAYIDLE_LOG, "a", buffering=1)
             # Isolate swayidle from any personal swayidle config so it only
             # runs the Hue callbacks managed by this application.
             sway_home = APP_DIR / "swayidle-home"
@@ -539,8 +699,10 @@ class HuePopup(QWidget):
             child_env["XDG_CONFIG_HOME"] = str(sway_xdg)
             self.swayidle = subprocess.Popen(
                 [swayidle, "-d", "-w", "timeout", str(self.idle_spin.value()), idle_cmd, "resume", active_cmd],
-                stdout=log, stderr=subprocess.STDOUT, env=child_env
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env, bufsize=0
             )
+            self.log_thread = threading.Thread(target=self.rolling_log.drain, args=(self.swayidle.stdout,), daemon=True)
+            self.log_thread.start()
             self.note.setText(f"Idle monitor active · dim after {self.idle_spin.value()} sec")
         except Exception as exc:
             self.swayidle = None
@@ -554,9 +716,13 @@ class HuePopup(QWidget):
             except Exception:
                 try:
                     self.swayidle.kill()
+                    self.swayidle.wait(timeout=2)
                 except Exception:
                     pass
             self.swayidle = None
+        if self.log_thread is not None:
+            self.log_thread.join(timeout=0.5)
+            self.log_thread = None
         IDLE_MARKER.unlink(missing_ok=True)
         if restore:
             self.leave_idle()
