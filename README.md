@@ -84,7 +84,7 @@ The bridge IP and preferences are saved automatically. Subsequent launches attem
 | Automatic dimming | Enabled | Global enable/disable |
 | Dim after | 60 seconds | 5–3600 seconds |
 | Minimum brightness | 20% | 0–100%; 0% turns lights off |
-| Fade duration | 2 seconds | 0–30 seconds; 0 is immediate |
+| Fade duration | 2 seconds | 0–3600 seconds; 0 is immediate |
 | Restore duration | 1.5 seconds | Fixed in the script |
 | Individual brightness | Saved or current bulb brightness | 1–100% |
 
@@ -115,7 +115,7 @@ Because this application requires the KDE Wayland session and system tray, it sh
 ### Option 1: KDE System Settings
 
 1. Open **System Settings** and search for **Autostart**.
-2. Add a login script (or an application entry accepting a custom command, depending on your Plasma version).
+2. Add a login script (or an application entry if you have the [build binary](https://github.com/dovry/kde-hue-control/releases) saved).
 3. For a login script, create the launcher below and select it in Autostart:
 
 ```bash
